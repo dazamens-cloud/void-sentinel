@@ -1,2 +1,5 @@
 # Los resultados son de cada tanda, no del repo.
 *.csv
+.guardado-respaldo/
+*.log
+.guardado-simulador-*/

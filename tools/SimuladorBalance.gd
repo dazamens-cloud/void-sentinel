@@ -23,6 +23,9 @@ extends Node
 #                    solo se mide la partida suelta, que en un idle es media
 #                    verdad: el bucle real es partida -> gastar ecos -> partida
 #                    mas fuerte.
+#   --nexo_completo=1  antes de cada politica, compra en el Nexo todo lo que
+#                    alcance el presupuesto (lo mas barato primero) y luego juega
+#                    --partidas. No combinable con --campana.
 #
 # Deja `tools/balance/resultados.csv` con una fila por partida.
 #
@@ -31,6 +34,10 @@ extends Node
 
 const RUTA_MUNDO := "res://escenas/mundo.tscn"
 const DIR_SALIDA := "res://tools/balance"
+# Tope de reloj REAL por partida. A x15, 600 s cortaban partidas de ~9000 s de
+# juego (asc 15-16) antes de que murieran: con el Nexo lleno sobrevive mucho mas.
+const TIEMPO_MAX_PARTIDA_MS := 21600000
+const SIN_LIMITE_MS := 4611686018427387904
 
 # Tipos de atacante que se desglosan en el CSV, en orden fijo de columnas.
 const TIPOS_DANO := ["basico", "tanque", "kamikaze", "sniper", "jefe"]
@@ -62,6 +69,32 @@ const POLITICAS := {
 		"danio", "rango_escaneo", "velocidad_ataque", "disparo_critico",
 		"multidisparo", "rebote", "salud", "energia_espectro",
 	],
+	# ── Candidatas a "como deberia jugarse" (2026-10-08) ──────────────────
+	# `_comprar()` sube UN nivel de cada cosa que pueda pagar, de arriba abajo,
+	# asi que la lista es sobre todo QUE entra en el build; el orden solo decide
+	# quien cobra primero cuando falta energia. Con energia finita, un build
+	# corto concentra y uno largo reparte.
+	#
+	# Lo que el build deberia tener, segun lo medido: dano (mata a los de
+	# contacto antes de que lleguen, que es lo que te hace intocable), alcance
+	# (lo unico que responde al que pega de lejos) y algo de economia (la unica
+	# rama donde la progresion permanente compone).
+	"recomendada": [
+		"energia_espectro", "danio", "rango_escaneo", "velocidad_ataque",
+		"multidisparo", "energia_ascension", "disparo_critico", "salud",
+	],
+	# La forma de jugar de Andres (bonus -> salud -> ataque) con la card nueva
+	# metida antes del dano: su estilo sin tocar nada mas.
+	"andres_alcance": [
+		"energia_espectro", "energia_ascension", "interes_tasa", "interes_cap",
+		"ecos_ascension", "salud", "recuperacion", "rango_escaneo",
+		"danio", "velocidad_ataque",
+	],
+	# El extremo contrario: solo lo imprescindible. Si gana, el juego premia
+	# concentrar y las listas largas son el error.
+	"foco": [
+		"energia_espectro", "danio", "rango_escaneo",
+	],
 }
 
 var _partidas: int = 3
@@ -71,6 +104,8 @@ var _tope_ascension: int = 25
 # Nombre del CSV: permite lanzar varias politicas en paralelo sin pisarse.
 var _salida: String = "resultados"
 var _campana: int = 0
+var _nexo_completo: bool = false
+var _tiempo_max_ms: int = TIEMPO_MAX_PARTIDA_MS
 
 var _filas: Array = []
 
@@ -80,11 +115,17 @@ func _ready() -> void:
 	print("═══ SIMULADOR DE BALANCE ═══")
 	print("%d partidas por politica, hasta ascension %d, a x%.0f\n"
 		% [_partidas, _tope_ascension, _velocidad])
+	if _nexo_completo and _campana > 0:
+		push_error("--nexo_completo y --campana no se pueden combinar: la campana reinicia el Nexo")
+		get_tree().quit(1)
+		return
 
 	for politica in _politicas:
 		if _campana > 0:
 			await _jugar_campana(politica)
 		else:
+			if _nexo_completo:
+				_preparar_nexo_completo()
 			for i in _partidas:
 				var fila: Dictionary = await _jugar_partida(politica, i + 1)
 				_filas.append(fila)
@@ -109,6 +150,9 @@ func _leer_argumentos() -> void:
 			"--tope":      _tope_ascension = maxi(1, int(partes[1]))
 			"--salida":    _salida = partes[1]
 			"--campana":   _campana = maxi(0, int(partes[1]))
+			"--nexo_completo": _nexo_completo = partes[1] == "1"
+			# 0 = sin limite de reloj: la partida solo acaba por muerte o por tope.
+			"--tiempo_max_h": _tiempo_max_ms = int(float(partes[1]) * 3600000.0) if float(partes[1]) > 0 else SIN_LIMITE_MS
 	_politicas = POLITICAS.keys() if politica == "todas" else [politica]
 
 
@@ -163,7 +207,7 @@ func _jugar_partida(politica: String, numero: int) -> Dictionary:
 		elif Time.get_ticks_msec() - t_ultimo_avance > 120000:
 			fin[1] = "estancada"
 			break
-		if Time.get_ticks_msec() - t0 > 600000:
+		if Time.get_ticks_msec() - t0 > _tiempo_max_ms:
 			fin[1] = "tiempo agotado"
 			break
 
@@ -257,6 +301,52 @@ func _preparar_campana() -> void:
 		hab["activa"] = gratis
 		for mid in hab.get("mejoras", {}).keys():
 			hab["mejoras"][mid]["nivel"] = 0
+
+
+# Nexo completo antes de cada politica (--nexo_completo=1): se regalan ecos y se
+# compra todo lo que alcance, lo mas barato primero, antes de la primera partida.
+# Asi todas las politicas arrancan con el mismo Nexo y solo cambia lo que compran
+# dentro. No se puede llegar al maximo de todas: el coste escala ~1.09^nivel y
+# `danio` costaria ~8e76 ecos, mas que cualquier int de Godot. El presupuesto
+# marca hasta donde llega cada una. Las bloqueadas (Commander) no se compran.
+const ECOS_NEXO_COMPLETO := 9000000000000000000
+const TOPE_COSTE_NEXO := 9.0e18
+
+func _preparar_nexo_completo() -> void:
+	for id in MejoraManager.mejoras.keys():
+		MejoraManager.mejoras[id]["nivel_nexo"] = 0
+	Economia.ecos = ECOS_NEXO_COMPLETO
+
+	var compradas := 0
+	while true:
+		var mejor := ""
+		var mejor_coste := INF
+		for id in MejoraManager.mejoras.keys():
+			var data: Dictionary = MejoraManager.mejoras[id]
+			if data.get("bloqueado", false) or data["nivel_nexo"] >= data["max_nivel"]:
+				continue
+			var coste := _coste_nexo_real(id)
+			if coste < mejor_coste:
+				mejor_coste = coste
+				mejor = id
+		if mejor == "" or mejor_coste > Economia.ecos:
+			break
+		Economia.gastar_ecos(int(mejor_coste))
+		MejoraManager.subir_nivel_nexo(mejor)
+		compradas += 1
+
+	print("  Nexo completo: %d niveles comprados, sobran %d ecos (descartados)"
+		% [compradas, Economia.ecos])
+	Economia.ecos = 0
+	MejoraManager.reiniciar_mejoras_inrun()
+
+
+# Coste del siguiente nivel del Nexo en float, para no desbordar un int.
+# Misma formula que MejoraManager.get_coste_nexo, sin truncar.
+func _coste_nexo_real(id: String) -> float:
+	var data: Dictionary = MejoraManager.mejoras[id]
+	var coste := float(data["coste_base"]) * pow(MejoraManager._factor_coste(data), data["nivel_nexo"])
+	return coste if coste < TOPE_COSTE_NEXO else INF
 
 
 # Gasta los ecos en mejoras permanentes del Nexo siguiendo el mismo orden de la
