@@ -31,7 +31,11 @@ const BASE := {
 	"basico":    {"hp": 15.0,  "atk": 3.0, "spd": 100.0, "recompensa": 5},
 	"tanque":    {"hp": 75.0,  "atk": 3.0, "spd": 60.0,  "recompensa": 15},
 	"kamikaze":  {"hp": 10.0,  "atk": 6.0, "spd": 200.0, "recompensa": 8},
-	"sniper":    {"hp": 12.0,  "atk": 4.5, "spd": 80.0,  "recompensa": 8},
+	# atk 4.5 → 3.0 (2026-12-16): con Nexo realista el sniper ponía el 86-98 % del
+	# daño encajado en 5 de 8 políticas. No es que esquive (el Nexo le acierta el
+	# 95 %): es el único que pega sin llegar, y pegaba un 50 % más que los que sí
+	# tienen que llegar. Ahora pega como básico y tanque.
+	"sniper":    {"hp": 12.0,  "atk": 3.0, "spd": 80.0,  "recompensa": 8},
 	"jefe":      {"hp": 150.0, "atk": 6.0, "spd": 50.0,  "recompensa": 50},
 	"commander": {"hp": 30.0,  "atk": 0.0, "spd": 100.0, "recompensa": 40},
 }
