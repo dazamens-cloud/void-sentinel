@@ -106,6 +106,9 @@ var _salida: String = "resultados"
 var _campana: int = 0
 var _nexo_completo: bool = false
 var _tiempo_max_ms: int = TIEMPO_MAX_PARTIDA_MS
+# Lanzar las habilidades de la Forja en cuanto estan listas. Sin esto el
+# simulador las compraba pero no las usaba nunca: su efecto no se medía.
+var _habilidades: bool = false
 
 var _filas: Array = []
 
@@ -151,6 +154,7 @@ func _leer_argumentos() -> void:
 			"--salida":    _salida = partes[1]
 			"--campana":   _campana = maxi(0, int(partes[1]))
 			"--nexo_completo": _nexo_completo = partes[1] == "1"
+			"--habilidades": _habilidades = partes[1] == "1"
 			# 0 = sin limite de reloj: la partida solo acaba por muerte o por tope.
 			"--tiempo_max_h": _tiempo_max_ms = int(float(partes[1]) * 3600000.0) if float(partes[1]) > 0 else SIN_LIMITE_MS
 	_politicas = POLITICAS.keys() if politica == "todas" else [politica]
@@ -184,6 +188,7 @@ func _jugar_partida(politica: String, numero: int) -> Dictionary:
 
 	Engine.time_scale = _velocidad
 	var compras: int = 0
+	var lanzadas: int = 0
 	var t0 := Time.get_ticks_msec()
 	var segundos_juego := 0.0
 	var energia_total := 0.0
@@ -198,6 +203,8 @@ func _jugar_partida(politica: String, numero: int) -> Dictionary:
 			energia_total += Economia.energia - energia_previa
 		energia_previa = Economia.energia
 		compras += _comprar(politica)
+		if _habilidades:
+			lanzadas += _lanzar_habilidades()
 		# Cortafuegos: una partida que no avanza no puede comerse la tanda en
 		# silencio. Se distingue "estancada" (la ascension no sube en 2 min) de
 		# "tiempo agotado" (avanza, pero muy despacio).
@@ -227,6 +234,7 @@ func _jugar_partida(politica: String, numero: int) -> Dictionary:
 		"compras": compras,
 		"energia_total": energia_total,
 		"salud_final": NexusStats.salud_actual,
+		"habilidades": lanzadas,
 	}
 
 	# Daño encajado por tipo de atacante. La columna `causa` solo dice quién
@@ -260,6 +268,19 @@ func _comprar(politica: String) -> int:
 			continue
 		comprados += MejoraManager.comprar_mejora(id, 1)
 	return comprados
+
+
+# Un jugador atento: lanza cada habilidad activa en cuanto sale de cooldown,
+# pero solo si hay enemigos en pantalla (si no, se malgasta). No elige el
+# momento óptimo, así que mide un suelo de lo que aportan, no el techo.
+func _lanzar_habilidades() -> int:
+	if get_tree().get_nodes_in_group("espectros").is_empty():
+		return 0
+	var n := 0
+	for id in HabilidadManager.get_activas():
+		if HabilidadEjecutor.activar(id):
+			n += 1
+	return n
 
 
 # ═══════════════════════════════════════════════════
@@ -439,6 +460,7 @@ func _escribir_csv() -> void:
 	var cabecera := "politica,partida,ascension,causa,segundos,compras,energia_total,salud_final,compras_nexo,ecos,compras_forja,fragmentos,dano_total"
 	for tipo in TIPOS_DANO:
 		cabecera += ",dano_" + tipo
+	cabecera += ",habilidades"
 	f.store_line(cabecera)
 	for fila in _filas:
 		var linea := "%s,%d,%d,%s,%.0f,%d,%.0f,%.0f,%d,%d,%d,%d,%.0f" % [
@@ -450,6 +472,7 @@ func _escribir_csv() -> void:
 		]
 		for tipo in TIPOS_DANO:
 			linea += ",%.0f" % fila.get("dano_" + tipo, 0.0)
+		linea += ",%d" % fila.get("habilidades", 0)
 		f.store_line(linea)
 	f.close()
 	print("\nCSV en ", ProjectSettings.globalize_path(ruta))
